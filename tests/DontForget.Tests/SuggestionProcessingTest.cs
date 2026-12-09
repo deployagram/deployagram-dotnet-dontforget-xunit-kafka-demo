@@ -5,18 +5,23 @@ using Avro.Generic;
 using Confluent.Kafka;
 using Confluent.SchemaRegistry;
 using Confluent.SchemaRegistry.Serdes;
+using Deployagram.ConfluentKafka;
+using Deployagram.LoggerClient;
+using Deployagram.MockHttp;
 using RichardSzalay.MockHttp;
 using Xunit;
 
 namespace DontForget.Tests;
 
-public sealed class SuggestionProcessingTest(KafkaFixture kafka)
+public sealed class SuggestionProcessingTest(DontForgetRunFixture run)
 {
     private static readonly string ExpectedEmailJson = """{"email":"vitest@nodejs.com","subject":"Don't forget to check this out!","body":"We think you've recently considered Refactoring (Fowler, Beck). The 1st edition is available in paperback!"}""";
 
     [Fact]
     public async Task MessageIsProcessed()
     {
+        var kafka = run.Kafka;
+        var logger = run.Logger!;
         var emailer = new MockHttpMessageHandler();
         var bodies = new List<string>();
         var emailerCall = emailer.When(HttpMethod.Post, DontForgetEnvironment.EmailerBaseUrl + DontForgetEnvironment.EmailPath)
@@ -27,21 +32,26 @@ public sealed class SuggestionProcessingTest(KafkaFixture kafka)
             })
             .Respond(HttpStatusCode.NoContent);
 
+        // Each record is reported to the Collector before DontForget handles it, and each Emailer call as it is made.
+        var consumerRecorder = new RecordingConsumer(logger, DontForgetEnvironment.CallerName);
+        var emailerRecorder = new MockHttpRecorder(logger, DontForgetEnvironment.CallerName, DontForgetEnvironment.EmailerName, DontForgetEnvironment.EmailerBaseUrl, emailer);
+
         await using var application = await DontForgetApplication.StartAsync(new DontForgetOptions
         {
             KafkaBrokers = kafka.BootstrapServers,
             SchemaRegistryUrl = kafka.SchemaRegistryUrl,
             EmailerBaseUrl = new Uri(DontForgetEnvironment.EmailerBaseUrl),
-            Http = new HttpClient(emailer),
+            Http = new HttpClient(emailerRecorder),
+            BeforeEachMessage = result => consumerRecorder.RecordAsync(result),
         });
 
-        await WhenMessageArrivesOnKafka();
+        await WhenMessageArrivesOnKafka(kafka);
 
         await ThenEmailerIsCalled(emailer, emailerCall, bodies);
     }
 
     // When: a suggestion arrives on the topic, as Avro, written with the registered schema.
-    private async Task WhenMessageArrivesOnKafka()
+    private static async Task WhenMessageArrivesOnKafka(KafkaFixture kafka)
     {
         var registry = new CachedSchemaRegistryClient(new SchemaRegistryConfig { Url = kafka.SchemaRegistryUrl });
         var schema = (RecordSchema)Avro.Schema.Parse(File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "schemas", "dont_forget_message.avsc")));
